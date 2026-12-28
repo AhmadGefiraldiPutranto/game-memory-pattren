@@ -1,0 +1,859 @@
+/*
+ * MEMORY PATTERN TRAINER - Black Pill STM32F411CE
+ * PlatformIO, framework CMSIS (pemrograman berbasis register, tanpa HAL)
+ *
+ * Clock sistem : HSI 16 MHz (dipaksa di clock_init, tanpa PLL)
+ *
+ * Pin mapping  :
+ *   PA5  SPI1_SCK  (AF5)  -> MAX7219 CLK
+ *   PA7  SPI1_MOSI (AF5)  -> MAX7219 DIN
+ *   PA4  GPIO out         -> MAX7219 CS
+ *   PB6  I2C1_SCL  (AF4)  -> OLED SSD1306 SCL
+ *   PB7  I2C1_SDA  (AF4)  -> OLED SSD1306 SDA
+ *   PA0  ADC1_IN0         -> potensiometer (wiper)
+ *   PB1  EXTI1            -> tombol Start (ke GND, pull-up internal)
+ *   PA1  TIM2_CH2  (AF1)  -> LED HIJAU (PWM, efek fade saat benar)
+ *   PA3  GPIO out         -> LED MERAH (menyala saat salah)
+ *   PA2  TIM5_CH3  (AF2)  -> buzzer pasif (PWM)
+ *   PB12..PB15 GPIO out   -> keypad baris R1..R4 (open-drain)
+ *   PB8, PB9, PB10, PB5   -> keypad kolom C1..C4 (input pull-up)
+ *
+ * Timer / interrupt :
+ *   TIM3 update interrupt tiap 1 ms (basis waktu seluruh sistem)
+ *   EXTI1 (tombol Start)
+ *
+ * Keypad 4x4 dipindai tiap 20 ms (flag diset oleh ISR TIM3).
+ * Nilai tombol hex: 0-9, A-D, * = E, # = F.
+ *
+ * OLED: SSD1306 128x64, alamat 0x3C atau 0x3D (dideteksi otomatis).
+ * Jika layar 1,3" (chip SH1106), ubah OLED_COL_OFFSET menjadi 2.
+ */
+
+#include "stm32f4xx.h"
+#include <stdint.h>
+#include <stdbool.h>
+
+/* ------------------------- Konfigurasi ------------------------- */
+/* Alamat PCF8574 (keypad) dideteksi otomatis: 0x20..0x27 atau 0x38..0x3F */
+#define I2C_TMO         30000UL
+#define OLED_FAST       1      /* 1 = I2C1 400 kHz, 0 = 100 kHz (jika layar tidak stabil) */
+#define OLED_COL_OFFSET 0      /* SSD1306 = 0, SH1106 = 2 */
+#define KEYPAD_TEST     0      /* 1 = di layar awal, 4 digit 7-segment menampilkan data mentah keypad (uji wiring).
+                                  Set 0 untuk tampilan final. */
+
+/* ------------------------- Variabel global ------------------------- */
+static uint8_t oled_addr = 0x3C;           /* diisi oleh oled_detect() */
+static volatile uint32_t g_ms = 0;         /* tick 1 ms dari TIM3        */
+static volatile uint8_t  f_scan = 0;       /* flag: saatnya scan keypad  */
+static volatile uint8_t  g_start = 0;      /* flag: tombol Start ditekan */
+static volatile uint32_t last_start = 0;
+
+/* ------------------------- Interrupt Service Routine ------------------------- */
+extern "C" void TIM3_IRQHandler(void)
+{
+    static uint8_t scan_cnt = 0;
+    if (TIM3->SR & TIM_SR_UIF) {
+        TIM3->SR = ~TIM_SR_UIF;            /* clear flag */
+        g_ms++;
+        if (++scan_cnt >= 20) {            /* tiap 20 ms */
+            scan_cnt = 0;
+            f_scan = 1;
+        }
+    }
+}
+
+extern "C" void EXTI1_IRQHandler(void)
+{
+    if (EXTI->PR & EXTI_PR_PR1) {
+        EXTI->PR = EXTI_PR_PR1;            /* clear pending (tulis 1) */
+        if ((uint32_t)(g_ms - last_start) > 200) {   /* debounce 200 ms */
+            last_start = g_ms;
+            g_start = 1;
+        }
+    }
+}
+
+/* ------------------------- Utilitas waktu ------------------------- */
+static inline bool due(uint32_t t) { return (int32_t)(g_ms - t) >= 0; }
+
+static void delay_ms(uint32_t ms)
+{
+    uint32_t t = g_ms;
+    while ((uint32_t)(g_ms - t) < ms) { }
+}
+
+/* ------------------------- GPIO ------------------------- */
+enum { M_IN = 0, M_OUT = 1, M_AF = 2, M_AN = 3 };
+
+static void gpio_cfg(GPIO_TypeDef *g, uint8_t pin, uint8_t mode,
+                     uint8_t af, bool od, uint8_t pull)
+{
+    g->MODER   = (g->MODER   & ~(3U << (pin * 2))) | ((uint32_t)mode << (pin * 2));
+    g->OTYPER  = (g->OTYPER  & ~(1U << pin))       | ((uint32_t)od   << pin);
+    g->OSPEEDR |= (3U << (pin * 2));                         /* very high speed */
+    g->PUPDR   = (g->PUPDR   & ~(3U << (pin * 2))) | ((uint32_t)pull << (pin * 2));
+    if (mode == M_AF) {
+        g->AFR[pin >> 3] = (g->AFR[pin >> 3] & ~(0xFU << ((pin & 7) * 4)))
+                         | ((uint32_t)af << ((pin & 7) * 4));
+    }
+}
+
+static void clock_init(void)
+{
+    /* Paksa SYSCLK = HSI 16 MHz, tanpa PLL dan tanpa prescaler,
+       agar semua perhitungan timer / I2C / SPI pasti benar. */
+    RCC->CR |= RCC_CR_HSION;
+    while (!(RCC->CR & RCC_CR_HSIRDY)) { }
+    RCC->CFGR = 0;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI) { }
+    RCC->CR &= ~(RCC_CR_PLLON | RCC_CR_HSEON);
+    FLASH->ACR = 0;
+
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN;
+    RCC->APB1ENR |= RCC_APB1ENR_I2C1EN |
+                    RCC_APB1ENR_TIM2EN | RCC_APB1ENR_TIM3EN | RCC_APB1ENR_TIM5EN;
+    RCC->APB2ENR |= RCC_APB2ENR_SPI1EN | RCC_APB2ENR_ADC1EN | RCC_APB2ENR_SYSCFGEN;
+    (void)RCC->APB2ENR;                     /* jeda sesudah enable clock */
+}
+
+static void gpio_init(void)
+{
+    GPIOA->BSRR = (1U << 4);                /* CS MAX7219 = HIGH */
+    gpio_cfg(GPIOA, 4, M_OUT, 0, false, 0);             /* PA4 CS            */
+    gpio_cfg(GPIOA, 5, M_AF, 5, false, 0);              /* PA5 SPI1_SCK      */
+    gpio_cfg(GPIOA, 7, M_AF, 5, false, 0);              /* PA7 SPI1_MOSI     */
+    gpio_cfg(GPIOB, 6, M_AF, 4, true, 1);               /* PB6 I2C1_SCL      */
+    gpio_cfg(GPIOB, 7, M_AF, 4, true, 1);               /* PB7 I2C1_SDA      */
+    gpio_cfg(GPIOA, 0, M_AN, 0, false, 0);              /* PA0 ADC1_IN0      */
+    gpio_cfg(GPIOB, 1, M_IN, 0, false, 1);              /* PB1 tombol, pull-up */
+    gpio_cfg(GPIOA, 1, M_AF, 1, false, 0);              /* PA1 TIM2_CH2      */
+    gpio_cfg(GPIOA, 2, M_AF, 2, false, 0);              /* PA2 TIM5_CH3      */
+    GPIOA->BSRR = (1U << (3 + 16));                     /* LED merah awal = mati */
+    gpio_cfg(GPIOA, 3, M_OUT, 0, false, 0);             /* PA3 LED merah     */
+
+    /* Keypad 4x4 langsung ke GPIO:
+       baris = PB12..PB15 (open-drain), kolom = PB8, PB9, PB10, PB5 (pull-up) */
+    GPIOB->BSRR = (0xFU << 12);
+    for (uint8_t pin = 12; pin <= 15; pin++) gpio_cfg(GPIOB, pin, M_OUT, 0, true, 0);
+    gpio_cfg(GPIOB, 8,  M_IN, 0, false, 1);
+    gpio_cfg(GPIOB, 9,  M_IN, 0, false, 1);
+    gpio_cfg(GPIOB, 10, M_IN, 0, false, 1);
+    gpio_cfg(GPIOB, 5,  M_IN, 0, false, 1);
+}
+
+/* ------------------------- TIM3: tick 1 ms ------------------------- */
+static void tim3_init(void)
+{
+    TIM3->PSC  = 15;                        /* 16 MHz / 16 = 1 MHz        */
+    TIM3->ARR  = 999;                       /* 1 MHz / 1000 = 1 kHz = 1 ms */
+    TIM3->EGR  = TIM_EGR_UG;
+    TIM3->SR   = 0;
+    TIM3->DIER = TIM_DIER_UIE;              /* interrupt update           */
+    TIM3->CR1  = TIM_CR1_CEN;
+    NVIC_SetPriority(TIM3_IRQn, 1);
+    NVIC_EnableIRQ(TIM3_IRQn);
+}
+
+/* ------------------------- EXTI1: tombol Start ------------------------- */
+static void exti_init(void)
+{
+    SYSCFG->EXTICR[0] = (SYSCFG->EXTICR[0] & ~SYSCFG_EXTICR1_EXTI1)
+                      | SYSCFG_EXTICR1_EXTI1_PB;       /* EXTI1 <- PB1 */
+    EXTI->IMR  |= EXTI_IMR_MR1;
+    EXTI->FTSR |= EXTI_FTSR_TR1;                       /* falling edge */
+    EXTI->PR    = EXTI_PR_PR1;
+    NVIC_SetPriority(EXTI1_IRQn, 2);
+    NVIC_EnableIRQ(EXTI1_IRQn);
+}
+
+/* ------------------------- PWM: TIM2_CH2 (LED), TIM5_CH3 (buzzer) ------------------------- */
+static void pwm_init(void)
+{
+    /* LED: 1 kHz, duty 0..999 */
+    TIM2->PSC   = 15;
+    TIM2->ARR   = 999;
+    TIM2->CCR2  = 0;
+    TIM2->CCMR1 = (6U << 12) | TIM_CCMR1_OC2PE;        /* PWM mode 1 ch2 */
+    TIM2->CCER  = TIM_CCER_CC2E;
+    TIM2->EGR   = TIM_EGR_UG;
+    TIM2->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
+
+    /* Buzzer: frekuensi diubah lewat ARR (timer 1 MHz) */
+    TIM5->PSC   = 15;
+    TIM5->ARR   = 999;
+    TIM5->CCR3  = 0;
+    TIM5->CCMR2 = (6U << 4) | TIM_CCMR2_OC3PE;         /* PWM mode 1 ch3 */
+    TIM5->CCER  = TIM_CCER_CC3E;
+    TIM5->EGR   = TIM_EGR_UG;
+    TIM5->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
+}
+
+static void buzzer_on(uint16_t f)
+{
+    if (f == 0) { TIM5->CCR3 = 0; return; }
+    uint32_t arr = 1000000UL / f - 1;
+    TIM5->ARR  = arr;
+    TIM5->CCR3 = arr / 2;                   /* duty 50% */
+    TIM5->EGR  = TIM_EGR_UG;
+}
+static void buzzer_off(void) { TIM5->CCR3 = 0; }
+
+/* Sequencer melodi non-blocking */
+struct Note { uint16_t f; uint16_t d; };
+#define NOTES(a) ((uint8_t)(sizeof(a) / sizeof((a)[0])))
+/* f = 0 berarti jeda (buzzer diam) */
+static const Note MEL_OK[]    = { {1000, 150}, {0, 120}, {1000, 150} };   /* BENAR: 2 kali bunyi */
+static const Note MEL_BAD[]   = { {300, 600} };                           /* SALAH: 1 kali bunyi */
+static const Note MEL_WIN[]   = { {523, 120}, {659, 120}, {784, 120}, {1047, 400} };
+static Note s_key[1];
+
+static const Note *mel = nullptr;
+static uint8_t  mel_n = 0, mel_i = 0;
+static uint32_t mel_next = 0;
+
+static void melody_start(const Note *m, uint8_t n)
+{
+    mel = m; mel_n = n; mel_i = 0;
+    buzzer_on(m[0].f);
+    mel_next = g_ms + m[0].d;
+}
+
+static void buzzer_service(void)
+{
+    if (!mel || !due(mel_next)) return;
+    mel_i++;
+    if (mel_i >= mel_n) { buzzer_off(); mel = nullptr; }
+    else { buzzer_on(mel[mel_i].f); mel_next = g_ms + mel[mel_i].d; }
+}
+
+static void key_tone(uint8_t k)
+{
+    s_key[0].f = 440 + k * 60;
+    s_key[0].d = 80;
+    melody_start(s_key, 1);
+}
+
+/* LED status: OFF / DIM / FADE (bernapas) / BLINK */
+enum LedMode { LED_OFF, LED_DIM, LED_FADE, LED_BLINK };
+static LedMode  ledmode = LED_OFF;
+static uint32_t led_next = 0;
+static int16_t  ledv = 0;
+static int8_t   leddir = 1;
+static bool     ledon = false;
+
+static inline void red_set(bool on)
+{
+    GPIOA->BSRR = on ? (1U << 3) : (1U << (3 + 16));
+}
+
+static void led_mode(LedMode m)
+{
+    ledmode = m; ledv = 0; leddir = 1; ledon = false; led_next = g_ms;
+    TIM2->CCR2 = (m == LED_DIM) ? 150 : 0;
+}
+
+static void led_service(void)
+{
+    if (!due(led_next)) return;
+    switch (ledmode) {
+    case LED_FADE:
+        led_next = g_ms + 5;
+        ledv += leddir * 20;
+        if (ledv >= 999) { ledv = 999; leddir = -1; }
+        if (ledv <= 0)   { ledv = 0;   leddir = 1;  }
+        TIM2->CCR2 = ledv;
+        break;
+    case LED_BLINK:
+        led_next = g_ms + 150;
+        ledon = !ledon;
+        TIM2->CCR2 = ledon ? 999 : 0;
+        break;
+    default:
+        led_next = g_ms + 50;
+        break;
+    }
+}
+
+/* ------------------------- ADC1 channel 0 ------------------------- */
+static void adc_init(void)
+{
+    ADC1->CR2   = 0;
+    ADC1->SMPR2 = 7;                        /* ch0: 480 siklus sampling */
+    ADC1->SQR1  = 0;                        /* 1 konversi               */
+    ADC1->SQR3  = 0;                        /* urutan 1 = channel 0     */
+    ADC1->CR2   = ADC_CR2_ADON | ADC_CR2_CONT;
+    delay_ms(2);                            /* waktu stabilisasi        */
+    ADC1->CR2  |= ADC_CR2_SWSTART;
+}
+
+static uint16_t adc_read(void)              /* rata-rata 8 sampel (0..4095) */
+{
+    uint32_t sum = 0;
+    for (uint8_t i = 0; i < 8; i++) {
+        while (!(ADC1->SR & ADC_SR_EOC)) { }
+        sum += ADC1->DR;                    /* baca DR = clear EOC */
+    }
+    return (uint16_t)(sum / 8);
+}
+
+/* ------------------------- I2C (register) ------------------------- */
+static void i2c_init(I2C_TypeDef *i2c)
+{
+    i2c->CR1 = I2C_CR1_SWRST;
+    i2c->CR1 = 0;
+    i2c->CR2 = 16;                          /* PCLK1 = 16 MHz            */
+#if OLED_FAST
+    if (i2c == I2C1) {                      /* fast mode 400 kHz untuk OLED */
+        i2c->CCR   = I2C_CCR_FS | 13;       /* 16 MHz / (3 x 13) ~ 410 kHz  */
+        i2c->TRISE = 6;                     /* 300 ns -> 16 x 0,3 + 1       */
+    } else
+#endif
+    {
+        i2c->CCR   = 80;                    /* standard mode 100 kHz     */
+        i2c->TRISE = 17;                    /* 16 + 1                    */
+    }
+    i2c->CR1 = I2C_CR1_PE | I2C_CR1_ACK;
+}
+
+static void i2c_stop(I2C_TypeDef *i2c)
+{
+    i2c->CR1 |= I2C_CR1_STOP;
+    uint32_t t = I2C_TMO;
+    while ((i2c->CR1 & I2C_CR1_STOP) && --t) { }      /* tunggu STOP terkirim */
+}
+
+static void i2c_abort(I2C_TypeDef *i2c)
+{
+    i2c->SR1 &= ~(I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO);
+    i2c_stop(i2c);
+}
+
+static void i2c_wait_idle(I2C_TypeDef *i2c)
+{
+    uint32_t t = I2C_TMO;
+    while ((i2c->SR2 & I2C_SR2_BUSY) && --t) { }
+    if (i2c->SR2 & I2C_SR2_BUSY) i2c_init(i2c);       /* bus macet: reset peripheral */
+}
+
+#define WAIT_OR_FAIL(i2c, cond) do { uint32_t _t = I2C_TMO; \
+    while (!(cond)) { if (--_t == 0) { i2c_abort(i2c); return false; } } } while (0)
+
+/* Kirim: [alamat][ctrl (opsional, ctrl < 0 = tidak ada)][data...] */
+static bool i2c_xfer(I2C_TypeDef *i2c, uint8_t addr, int16_t ctrl,
+                     const uint8_t *d, uint16_t n)
+{
+    volatile uint32_t tmp;
+    i2c_wait_idle(i2c);
+
+    i2c->CR1 |= I2C_CR1_START;
+    WAIT_OR_FAIL(i2c, i2c->SR1 & I2C_SR1_SB);
+    i2c->DR = (uint32_t)(addr << 1);
+    WAIT_OR_FAIL(i2c, i2c->SR1 & (I2C_SR1_ADDR | I2C_SR1_AF));
+    if (i2c->SR1 & I2C_SR1_AF) { i2c_abort(i2c); return false; }   /* NACK */
+    tmp = i2c->SR1; tmp = i2c->SR2; (void)tmp;        /* clear ADDR */
+
+    if (ctrl >= 0) {
+        WAIT_OR_FAIL(i2c, i2c->SR1 & I2C_SR1_TXE);
+        i2c->DR = (uint32_t)ctrl;
+    }
+    for (uint16_t i = 0; i < n; i++) {
+        WAIT_OR_FAIL(i2c, i2c->SR1 & I2C_SR1_TXE);
+        i2c->DR = d[i];
+    }
+    WAIT_OR_FAIL(i2c, i2c->SR1 & I2C_SR1_BTF);
+    i2c_stop(i2c);
+    return true;
+}
+
+/* ------------------------- OLED SSD1306 128x64 (I2C1) ------------------------- */
+static uint8_t fb[8][128];                  /* framebuffer: 8 page x 128 kolom */
+
+/* Font 5x7, ASCII 0x20 (spasi) sampai 0x5A ('Z'); kolom, bit0 = baris atas */
+static const uint8_t FONT[59][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62}, {0x36,0x49,0x56,0x20,0x50}, {0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00}, {0x00,0x41,0x22,0x1C,0x00}, {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00}, {0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00}, {0x00,0x56,0x36,0x00,0x00},
+    {0x08,0x14,0x22,0x41,0x00}, {0x14,0x14,0x14,0x14,0x14}, {0x00,0x41,0x22,0x14,0x08}, {0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E}, {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00}, {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40}, {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46}, {0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F}, {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63}, {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}
+};
+
+static const uint8_t OLED_INIT[] = {
+    0xAE,             /* display off                  */
+    0xD5, 0x80,       /* clock divide                 */
+    0xA8, 0x3F,       /* multiplex 64                 */
+    0xD3, 0x00,       /* display offset               */
+    0x40,             /* start line 0                 */
+    0x8D, 0x14,       /* charge pump on               */
+    0x20, 0x02,       /* page addressing mode         */
+    0xA1,             /* segment remap                */
+    0xC8,             /* COM scan direction terbalik  */
+    0xDA, 0x12,       /* COM pins                     */
+    0x81, 0xCF,       /* kontras                      */
+    0xD9, 0xF1,       /* pre-charge                   */
+    0xDB, 0x40,       /* VCOMH                        */
+    0xA4,             /* tampilkan isi RAM            */
+    0xA6,             /* normal (bukan inverse)       */
+    0xAF              /* display on                   */
+};
+
+static bool oled_detect(void)
+{
+    const uint8_t off = 0xAE;
+    for (uint8_t a = 0x3C; a <= 0x3D; a++) {
+        if (i2c_xfer(I2C1, a, 0x00, &off, 1)) { oled_addr = a; return true; }
+    }
+    return false;
+}
+
+static void oled_init(void)
+{
+    i2c_xfer(I2C1, oled_addr, 0x00, OLED_INIT, sizeof(OLED_INIT));
+}
+
+static void oled_flush(void)
+{
+    for (uint8_t p = 0; p < 8; p++) {
+        uint8_t c[3] = { (uint8_t)(0xB0 | p),
+                         (uint8_t)(OLED_COL_OFFSET & 0x0F),
+                         (uint8_t)(0x10 | (OLED_COL_OFFSET >> 4)) };
+        i2c_xfer(I2C1, oled_addr, 0x00, c, 3);
+        i2c_xfer(I2C1, oled_addr, 0x40, fb[p], 128);
+    }
+}
+
+static void oled_clear(void)
+{
+    for (uint8_t p = 0; p < 8; p++)
+        for (uint8_t x = 0; x < 128; x++) fb[p][x] = 0;
+}
+
+static inline void fb_put(uint8_t x, uint8_t page, uint8_t v)
+{
+    if (x < 128 && page < 8) fb[page][x] = v;
+}
+
+/* Gambar satu karakter. scale 1 = 6x8 piksel, scale 2 = 12x16 piksel (2 page). */
+static void oled_char(uint8_t x, uint8_t page, char c, uint8_t scale)
+{
+    if (c >= 'a' && c <= 'z') c = (char)(c - 32);     /* huruf kecil -> besar */
+    if (c < 32 || c > 90) c = '?';
+    const uint8_t *g = FONT[c - 32];
+    for (uint8_t col = 0; col < 5; col++) {
+        uint8_t bits = g[col];
+        if (scale == 1) {
+            fb_put(x + col, page, bits);
+        } else {
+            uint16_t w = 0;                           /* tiap bit digandakan secara vertikal */
+            for (uint8_t b = 0; b < 7; b++)
+                if (bits & (1U << b)) w |= (uint16_t)(3U << (2 * b));
+            for (uint8_t dx = 0; dx < 2; dx++) {      /* dan secara horizontal */
+                fb_put(x + col * 2 + dx, page,     (uint8_t)(w & 0xFF));
+                fb_put(x + col * 2 + dx, page + 1, (uint8_t)(w >> 8));
+            }
+        }
+    }
+}
+
+static uint8_t str_len(const char *s) { uint8_t n = 0; while (s[n]) n++; return n; }
+
+static void oled_text(uint8_t x, uint8_t page, const char *s, uint8_t scale)
+{
+    for (; *s; s++) {
+        oled_char(x, page, *s, scale);
+        x += 6 * scale;
+        if (x >= 128) break;
+    }
+}
+
+static void oled_text_center(uint8_t page, const char *s, uint8_t scale)
+{
+    uint16_t w = (uint16_t)str_len(s) * 6 * scale;
+    uint8_t x = (w >= 128) ? 0 : (uint8_t)((128 - w) / 2);
+    oled_text(x, page, s, scale);
+}
+
+/* Tata letak layar:
+ *  page 0      : status (kecil)          page 1 : garis pemisah
+ *  page 2-3    : teks besar baris 1      page 4-5 : teks besar baris 2
+ *  page 7      : info (kecil)                                              */
+static void oled_screen(const char *status, const char *l1, const char *l2, const char *info)
+{
+    oled_clear();
+    oled_text(0, 0, status, 1);
+    for (uint8_t x = 0; x < 128; x++) fb[1][x] = 0x80;
+    oled_text_center(2, l1, 2);
+    oled_text_center(4, l2, 2);
+    oled_text_center(7, info, 1);
+    oled_flush();
+}
+
+static void put_str(char *&p, const char *s) { while (*s) *p++ = *s++; }
+static void put_num(char *&p, uint32_t v)
+{
+    char t[10]; int n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) *p++ = t[--n];
+}
+
+/* ------------------------- MAX7219 via SPI1 ------------------------- */
+static const uint8_t SEG[16] = {            /* bit: DP A B C D E F G */
+    0x7E, 0x30, 0x6D, 0x79, 0x33, 0x5B, 0x5F, 0x70,   /* 0-7 */
+    0x7F, 0x7B, 0x77, 0x1F, 0x4E, 0x3D, 0x4F, 0x47    /* 8,9,A,b,C,d,E,F */
+};
+
+static void spi1_init(void)
+{
+    SPI1->CR1 = SPI_CR1_MSTR | (3U << 3)    /* master, fPCLK/16 = 1 MHz */
+              | SPI_CR1_SSM | SPI_CR1_SSI   /* NSS software             */
+              | SPI_CR1_DFF;                /* frame 16 bit             */
+    SPI1->CR1 |= SPI_CR1_SPE;
+}
+
+static void max_write(uint8_t reg, uint8_t val)
+{
+    GPIOA->BSRR = (1U << (4 + 16));         /* CS LOW  */
+    SPI1->DR = (uint16_t)((reg << 8) | val);
+    while (!(SPI1->SR & SPI_SR_TXE)) { }
+    while (SPI1->SR & SPI_SR_BSY) { }
+    GPIOA->BSRR = (1U << 4);                /* CS HIGH */
+}
+
+static void max_init(void)
+{
+    max_write(0x0F, 0x00);                  /* display test off      */
+    max_write(0x0B, 0x07);                  /* scan limit: 8 digit   */
+    max_write(0x09, 0x00);                  /* tanpa decode (tabel sendiri) */
+    max_write(0x0A, 0x08);                  /* kecerahan sedang      */
+    for (uint8_t d = 1; d <= 8; d++) max_write(d, 0x00);
+    max_write(0x0C, 0x01);                  /* normal operation      */
+}
+
+/* posisi 0 = digit paling kiri. Jika urutan terbalik, ubah (8 - i) menjadi (i + 1). */
+static void seg_pattern(const uint8_t *p, uint8_t n)
+{
+    for (uint8_t i = 0; i < 8; i++) max_write(8 - i, i < n ? SEG[p[i] & 0x0F] : 0x00);
+}
+static void seg_dashes(uint8_t n)
+{
+    for (uint8_t i = 0; i < 8; i++) max_write(8 - i, i < n ? 0x01 : 0x00);
+}
+static void seg_all8(void)
+{
+    for (uint8_t d = 1; d <= 8; d++) max_write(d, SEG[8]);
+}
+
+/* ------------------------- Keypad 4x4 langsung ke GPIO ------------------------- */
+static const uint8_t KEYMAP[4][4] = {
+    { 0x1, 0x2, 0x3, 0xA },
+    { 0x4, 0x5, 0x6, 0xB },
+    { 0x7, 0x8, 0x9, 0xC },
+    { 0xE, 0x0, 0xF, 0xD }                  /* * = E, # = F */
+};
+
+static uint8_t kp_cols[4] = { 0xF, 0xF, 0xF, 0xF };   /* hasil baca kolom tiap baris */
+
+/* Turunkan satu baris (PB12..PB15) lalu baca kolom (PB8, PB9, PB10, PB5) */
+static int8_t keypad_scan(void)
+{
+    int8_t found = -1;
+    for (uint8_t r = 0; r < 4; r++) {
+        GPIOB->BSRR = (0xFU << 12);                       /* semua baris dilepas (HIGH) */
+        GPIOB->BSRR = (1U << (12 + r + 16));              /* turunkan baris r */
+        for (volatile uint8_t d = 0; d < 100; d++) { }    /* waktu stabil */
+        uint32_t idr = GPIOB->IDR;
+        uint8_t cols = (uint8_t)(((idr >> 8) & 1U) | (((idr >> 9) & 1U) << 1) |
+                                 (((idr >> 10) & 1U) << 2) | (((idr >> 5) & 1U) << 3));
+        kp_cols[r] = cols;
+        if (found < 0 && cols != 0x0F) {
+            for (uint8_t c = 0; c < 4; c++) {
+                if (!(cols & (1U << c))) { found = (int8_t)KEYMAP[r][c]; break; }
+            }
+        }
+    }
+    GPIOB->BSRR = (0xFU << 12);
+    return found;
+}
+
+static int8_t s_cand = -1;
+static bool   s_latched = true;
+static int8_t g_key = -1;                   /* event tombol (0..15), -1 = kosong */
+
+static void keypad_poll(void)
+{
+    int8_t k = keypad_scan();
+    if (k != s_cand) { s_cand = k; return; }              /* debounce: 2x pembacaan sama */
+    if (k < 0) s_latched = false;
+    else if (!s_latched) { s_latched = true; g_key = k; }
+}
+
+/* ------------------------- Logika game ------------------------- */
+enum State { S_IDLE, S_SHOW, S_INPUT, S_OK, S_OVER, S_WIN };
+static State    st = S_IDLE;
+static uint8_t  level = 1, len = 3, inpos = 0;
+static uint8_t  pattern[8], input[8];
+static uint16_t score = 0, hiscore = 0;
+static uint32_t t_deadline = 0;
+
+/* ---- Tingkat kesulitan diatur potensiometer (3 zona) ----
+ *  Zona   ADC          Digit awal   Waktu tampil   Jumlah level
+ *  MUDAH  0..1364      3            5,0 detik      6 (pola 3..8 digit)
+ *  SEDANG 1365..2729   4            3,0 detik      5 (pola 4..8 digit)
+ *  SULIT  2730..4095   5            1,5 detik      4 (pola 5..8 digit)
+ * Tiap digit tambahan pada level berikutnya menambah waktu tampil 0,3 detik. */
+static const char     *const DIFF_NAME[3]   = { "MUDAH", "SEDANG", "SULIT" };
+static const uint8_t  DIFF_LEN0[3]          = { 3, 4, 5 };
+static const uint16_t DIFF_SHOW_MS[3]       = { 5000, 3000, 1500 };
+static uint8_t diff  = 0;                   /* zona potensiometer saat ini (layar awal) */
+static uint8_t gdiff = 0;                   /* zona yang dikunci saat game dimulai      */
+static uint8_t max_level = 6;
+static uint32_t pot_next = 0;
+
+/* Zona dengan histeresis +-100 agar tidak berkedip di batas zona */
+static uint8_t diff_from_adc(uint16_t v, uint8_t cur)
+{
+    const int lo = 1365, hi = 2730, h = 100;
+    if (cur == 0) { if (v > lo + h) return (v > hi + h) ? 2 : 1; return 0; }
+    if (cur == 1) { if (v < lo - h) return 0; if (v > hi + h) return 2; return 1; }
+    if (v < hi - h) return (v < lo - h) ? 0 : 1;
+    return 2;
+}
+static uint32_t last_raw = 0xFFFFFFFFUL;       /* cache tampilan diagnostik keypad */
+
+static uint32_t rng = 2463534242UL;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+
+/* Layar permainan: baris status selalu menampilkan level dan skor */
+static void play_screen(const char *l1, const char *l2, const char *info)
+{
+    char b[24]; char *p = b;
+    put_str(p, "LV:");    put_num(p, level);
+    put_str(p, " SKOR:"); put_num(p, score);
+    put_str(p, " ");      put_str(p, DIFF_NAME[gdiff]);
+    *p = 0;
+    oled_screen(b, l1, l2, info);
+}
+
+static void input_screen(void)
+{
+    char b[12]; char *p = b;
+    put_num(p, inpos); put_str(p, "/"); put_num(p, len);
+    *p = 0;
+    play_screen("INPUT", b, "KETIK DI KEYPAD");
+}
+
+static void best_info(char *b)
+{
+    char *p = b;
+    put_str(p, "BEST:"); put_num(p, hiscore);
+    *p = 0;
+}
+
+static void idle_screen(void)
+{
+    char b[24]; char *p = b;
+    put_str(p, DIFF_NAME[diff]); put_str(p, " - ");
+    put_num(p, DIFF_LEN0[diff]); put_str(p, " DIGIT");
+    *p = 0;
+    oled_screen("TEKAN START", "ARE YOU", "READY?", b);
+#if !KEYPAD_TEST
+    seg_dashes(DIFF_LEN0[diff]);                          /* pratinjau jumlah digit 7-segment */
+#endif
+}
+
+static void enter_idle(void)
+{
+    st = S_IDLE;
+    for (uint8_t d = 1; d <= 8; d++) max_write(d, 0x00);
+    idle_screen();
+    pot_next = g_ms + 150;
+    s_cand = -1; s_latched = true; g_key = -1;
+    last_raw = 0xFFFFFFFFUL;
+    led_mode(LED_OFF);
+    red_set(false);
+}
+
+static void new_round(void)
+{
+    len = DIFF_LEN0[gdiff] + level - 1;                   /* jumlah digit sesuai kesulitan */
+    for (uint8_t i = 0; i < len; i++) pattern[i] = rnd() % 14;               /* 0-9, A-D saja (sesuai tombol keypad) */
+    seg_pattern(pattern, len);
+
+    uint32_t show_ms = DIFF_SHOW_MS[gdiff] + (uint32_t)(len - DIFF_LEN0[gdiff]) * 300UL;
+    t_deadline = g_ms + show_ms;
+
+    play_screen("LIHAT", "POLA...", "");
+    led_mode(LED_OFF);
+    red_set(false);
+    st = S_SHOW;
+}
+
+static void start_game(void)
+{
+    rng ^= (TIM5->CNT) ^ (g_ms << 8) ^ 0xA5A5A5A5UL;      /* seed acak */
+    if (rng == 0) rng = 1;
+    diff = diff_from_adc(adc_read(), diff);               /* baca potensiometer saat Start */
+    gdiff = diff;                                         /* kunci kesulitan selama game */
+    max_level = (uint8_t)(8 - DIFF_LEN0[gdiff] + 1);      /* pola maksimum 8 digit */
+    level = 1;
+    score = 0;
+    new_round();
+}
+
+static void begin_input(void)
+{
+    seg_dashes(0);                                        /* pola dihapus */
+    inpos = 0;
+    t_deadline = g_ms + 5000UL + (uint32_t)len * 2000UL;  /* batas waktu input */
+    input_screen();
+    led_mode(LED_OFF);
+    red_set(false);
+    s_cand = -1; s_latched = true; g_key = -1;            /* tombol harus dilepas dulu */
+    st = S_INPUT;
+}
+
+static void fail(const char *l1, const char *l2)
+{
+    st = S_OVER;
+    if (score > hiscore) hiscore = score;
+    seg_pattern(pattern, len);                            /* tampilkan jawaban benar */
+    char b[16]; best_info(b);
+    play_screen(l1, l2, b);
+    melody_start(MEL_BAD, NOTES(MEL_BAD));            /* 1 kali bunyi */
+    led_mode(LED_OFF);                                /* hijau mati */
+    red_set(true);                                    /* merah menyala */
+}
+
+static void correct(void)
+{
+    st = S_OK;
+    score += (uint16_t)len * 10;
+    char b[12]; char *p = b;
+    put_str(p, "+"); put_num(p, (uint32_t)len * 10);
+    *p = 0;
+    play_screen("ANDA", "BENAR!", b);
+    melody_start(MEL_OK, NOTES(MEL_OK));              /* 2 kali bunyi */
+    led_mode(LED_FADE);                               /* hijau menyala (fade) */
+    red_set(false);
+    t_deadline = g_ms + 1500;
+}
+
+static void win(void)
+{
+    st = S_WIN;
+    if (score > hiscore) hiscore = score;
+    seg_all8();
+    char b[16]; best_info(b);
+    play_screen("MENANG!", "SEMUA LV", b);
+    melody_start(MEL_WIN, NOTES(MEL_WIN));
+    led_mode(LED_FADE);
+    red_set(false);
+}
+
+static void handle_key(uint8_t k)
+{
+    input[inpos++] = k;
+    seg_dashes(inpos);                                    /* umpan balik tanpa membuka pola */
+    if (k != pattern[inpos - 1]) { fail("ANDA", "SALAH!"); return; }
+    if (inpos >= len)            { correct();              return; }
+    input_screen();
+}
+
+/* ------------------------- main ------------------------- */
+int main(void)
+{
+    clock_init();
+    gpio_init();
+    tim3_init();
+    __enable_irq();
+
+    i2c_init(I2C1);
+    spi1_init();
+    adc_init();
+    pwm_init();
+    exti_init();
+
+    max_init();
+    delay_ms(100);                                        /* tunggu OLED siap */
+
+    /* Cari OLED. Jika tidak ada yang menjawab: 7-segment "E1" + LED berkedip cepat */
+    while (!oled_detect()) {
+        max_write(8, SEG[14]);                            /* E */
+        max_write(7, SEG[1]);                             /* 1 */
+        TIM2->CCR2 = 999; delay_ms(100);
+        TIM2->CCR2 = 0;   delay_ms(100);
+    }
+    max_init();                                           /* bersihkan "E1" */
+    oled_init();
+
+    enter_idle();
+
+    while (1) {
+        if (g_start) {                                    /* Start / Reset */
+            g_start = 0;
+            start_game();
+        }
+        if (f_scan) {
+            f_scan = 0;
+            if (st == S_INPUT || st == S_IDLE) keypad_poll();
+        }
+
+        buzzer_service();
+        led_service();
+
+        switch (st) {
+        case S_IDLE:                                      /* uji keypad di layar awal */
+            if (g_key >= 0) {
+                uint8_t k = (uint8_t)g_key;
+                g_key = -1;
+                key_tone(k);
+            }
+            if (due(pot_next)) {                              /* ubah kesulitan dengan memutar potensiometer */
+                pot_next = g_ms + 150;
+                uint8_t d = diff_from_adc(adc_read(), diff);
+                if (d != diff) { diff = d; idle_screen(); }
+            }
+#if KEYPAD_TEST
+            {   /* 4 digit 7-segment = hasil baca kolom untuk baris 1..4. Normal tanpa tombol: FFFF */
+                uint32_t cur = ((uint32_t)kp_cols[0] << 12) | ((uint32_t)kp_cols[1] << 8) |
+                               ((uint32_t)kp_cols[2] << 4)  |  (uint32_t)kp_cols[3];
+                if (cur != last_raw) {
+                    last_raw = cur;
+                    seg_pattern(kp_cols, 4);
+                }
+            }
+#endif
+            break;
+        case S_SHOW:
+            if (due(t_deadline)) begin_input();
+            break;
+        case S_INPUT:
+            if (g_key >= 0) {
+                uint8_t k = (uint8_t)g_key;
+                g_key = -1;
+                handle_key(k);
+            } else if (due(t_deadline)) {
+                fail("WAKTU", "HABIS");
+            }
+            break;
+        case S_OK:
+            if (due(t_deadline)) {
+                level++;
+                if (level > max_level) win();
+                else new_round();
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
